@@ -72,9 +72,9 @@ def selective_accept(
     Rules:
     - If scenario_ids is provided, ONLY those scenarios are accepted.
     - If accept_changed is True, all CHANGED_BUT_VALID scenarios are accepted.
-    - REGRESSED scenarios are blocked unless accept_regressions is True.
-    - NOT_EVALUATED scenarios are NEVER modified (copied from current_baseline).
-    - IMPROVED, UNCHANGED, NEW are accepted by default (unless scenario_ids restricts).
+    - FAIL or REGRESSED scenarios require accept_regressions.
+    - NOT_EVALUATED and UNCHANGED entries are preserved.
+    - Changes that would discard a distribution require recalibration.
 
     Returns a new Baseline object merging the accepted changes with the unaccepted
     parts of the current baseline.
@@ -87,14 +87,9 @@ def selective_accept(
             )
     new_baseline_obj = baseline_from_report(report)
 
-    # We will build the new tests dictionary by picking either from current_baseline or new_baseline_obj
-    merged_tests = {}
-
-    # First, copy over everything from current baseline
-    for test_id, current_test in current_baseline.tests.items():
-        merged_tests[test_id] = current_test
-
+    merged_tests = current_baseline.tests.copy()
     errors = []
+    calibrated = []
 
     # Build classification lookup
     classifications = {s.scenario_id: s.classification for s in impact.scenarios}
@@ -111,15 +106,15 @@ def selective_accept(
             # Skip if specific IDs were requested and this is not one of them
             continue
 
-        if classification == "REGRESSED":
-            if not accept_regressions:
-                errors.append(test_id)
-                continue
+        if classification == "CHANGED_BUT_VALID" and not accept_changed and scenario_ids is None:
+            continue
 
-        if classification == "CHANGED_BUT_VALID":
-            # Only accept if --changed was specified, or if specifically requested by ID
-            if not accept_changed and (scenario_ids is None or test_id not in scenario_ids):
-                continue
+        if not accept_regressions and (new_test.status == "FAIL" or classification == "REGRESSED"):
+            errors.append(test_id)
+            continue
+
+        if classification == "UNCHANGED":
+            continue
 
         # If we made it here, we accept the new test, preserving compatible calibration data
         existing_test = current_baseline.tests.get(test_id)
@@ -132,12 +127,25 @@ def selective_accept(
         )
         if preserved is not None:
             new_test = new_test.model_copy(update={"distribution": preserved})
+        elif existing_test is not None and existing_test.distribution is not None:
+            calibrated.append(test_id)
+            continue
         merged_tests[test_id] = new_test
 
     if errors:
+        label = (
+            "REGRESSED" if all(classifications[tid] == "REGRESSED" for tid in errors) else "failing"
+        )
         raise PromptDriftError(
-            f"Cannot accept {len(errors)} REGRESSED scenario(s) without --accept-regressions:\n"
+            f"Cannot accept {len(errors)} {label} scenario(s) without --accept-regressions:\n"
             + "\n".join(f"  - {tid}" for tid in errors)
+        )
+
+    if calibrated:
+        raise BaselineError(
+            "Acceptance would discard sampled distributions for: "
+            + ", ".join(calibrated)
+            + ". Recalibrate with 'promptdrift baseline --samples N --force' instead."
         )
 
     # Return a new baseline with the merged tests and updated revision info

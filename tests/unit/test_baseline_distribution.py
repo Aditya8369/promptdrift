@@ -1656,3 +1656,63 @@ def test_uncalibrated_heuristic_and_exit_code_status_coherence(tmp_path: Path, m
     validated = action_mod.validate_report(payload, "monitor", cli_res.exit_code, 8)
     assert validated["counts"] == {"PASS": 1, "WARN": 0, "FAIL": 1, "ERROR": 1}
     assert validated["diagnosis_counts"]["observed_model_drift"] == 1
+
+
+@pytest.fixture
+def calibrated_suite(tmp_path: Path):
+    fixture = Path(__file__).parents[1] / "fixtures" / "selective_accept.yaml"
+    config = tmp_path / "promptdrift.yaml"
+    config.write_bytes(fixture.read_bytes())
+    (tmp_path / "prompt.txt").write_text("ok")
+    args = ["--config", str(config)]
+    result = runner.invoke(app, ["baseline", *args, "--samples", "3"])
+    assert result.exit_code == 0, result.output
+    return config, tmp_path / "baseline.json"
+
+
+def test_accept_new_failure_requires_override(calibrated_suite):
+    config, path = calibrated_suite
+    before = path.read_bytes()
+    with config.open("a") as suite:
+        suite.write("""
+  - id: new-failure
+    prompt: prompt.txt
+    assertions:
+      - type: contains
+        value: missing
+""")
+
+    args = ["accept", "--force", "--config", str(config)]
+    blocked = runner.invoke(app, args)
+    assert blocked.exit_code != 0
+    assert "--accept-regressions" in blocked.output
+    assert "new-failure" in blocked.output
+    assert path.read_bytes() == before
+
+    selected = runner.invoke(app, [*args, "--scenario", "test-echo"])
+    assert selected.exit_code == 0, selected.output
+    assert "new-failure" not in Baseline.model_validate_json(path.read_bytes()).tests
+
+    accepted = runner.invoke(app, [*args, "--accept-regressions"])
+    assert accepted.exit_code == 0, accepted.output
+    assert Baseline.model_validate_json(path.read_bytes()).tests["new-failure"].status == "FAIL"
+
+
+def test_accept_preserves_unchanged_calibration(calibrated_suite):
+    config, path = calibrated_suite
+    original = Baseline.model_validate_json(path.read_bytes()).tests["test-echo"]
+    assert original.distribution.samples == 3
+    result = runner.invoke(app, ["accept", "--force", "--config", str(config)])
+    assert result.exit_code == 0, result.output
+    assert Baseline.model_validate_json(path.read_bytes()).tests["test-echo"] == original
+
+
+def test_accept_changed_calibration_requires_resampling(calibrated_suite):
+    config, path = calibrated_suite
+    before = path.read_bytes()
+    (config.parent / "prompt.txt").write_text("still ok")
+    result = runner.invoke(app, ["accept", "--force", "--config", str(config), "--changed"])
+    assert result.exit_code != 0
+    assert "--samples" in result.output
+    assert "test-echo" in result.output
+    assert path.read_bytes() == before
