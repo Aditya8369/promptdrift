@@ -8,7 +8,6 @@ an application's code/retrieval/environment remained unchanged.
 from __future__ import annotations
 
 import hashlib
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from promptdrift.engine.baseline import (
@@ -342,6 +341,39 @@ def _probe_sample(provider, prompt: str, active: Config) -> ModelResponse | None
         return None
 
 
+async def _aprobe_sample(provider, prompt: str, active: Config) -> ModelResponse | None:
+    try:
+        return await provider.acomplete(
+            prompt,
+            temperature=active.defaults.temperature,
+            max_output_tokens=active.defaults.max_output_tokens,
+        )
+    except ProviderBudgetExceededError:
+        raise
+    except ProviderError:
+        return None
+
+
+async def _acollect_monitor_responses(
+    prepared: list[tuple[TestCase, str, Provenance]],
+    samples: int,
+    provider,
+    active: Config,
+) -> list[list[ModelResponse | None]]:
+    import asyncio
+
+    concurrency = active.provider.resilience.concurrency
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _bounded_probe(prompt: str) -> ModelResponse | None:
+        async with sem:
+            return await _aprobe_sample(provider, prompt, active)
+
+    flat_tasks = [_bounded_probe(prompt) for _, prompt, _ in prepared for _ in range(samples)]
+    flat_results = await asyncio.gather(*flat_tasks)
+    return [list(flat_results[i * samples : (i + 1) * samples]) for i in range(len(prepared))]
+
+
 def _collect_monitor_responses(
     prepared: list[tuple[TestCase, str, Provenance]],
     samples: int,
@@ -356,21 +388,9 @@ def _collect_monitor_responses(
             for _, prompt, _ in prepared
         ]
 
-    max_workers = min(concurrency, planned_requests)
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures_by_test = [
-            [pool.submit(_probe_sample, provider, prompt, active) for _ in range(samples)]
-            for _, prompt, _ in prepared
-        ]
-        try:
-            return [
-                [future.result() for future in test_futures] for test_futures in futures_by_test
-            ]
-        except Exception:
-            for test_futures in futures_by_test:
-                for future in test_futures:
-                    future.cancel()
-            raise
+    from promptdrift.providers.resilience import run_async_sync
+
+    return run_async_sync(lambda: _acollect_monitor_responses(prepared, samples, provider, active))
 
 
 def monitor_suite(

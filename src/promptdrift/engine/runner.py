@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from promptdrift.engine.provenance import fingerprint, with_response
@@ -76,6 +76,40 @@ def evaluation_status(evaluations: list[EvaluationResult]) -> str:
     return "WARN" if any(not item.passed for item in evaluations) else "PASS"
 
 
+async def _async_run_suite(
+    config: Config, prepared: list[tuple[TestCase, str]], provider
+) -> list[TestRun]:
+    concurrency = config.provider.resilience.concurrency
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _run_single(test: TestCase, prompt: str) -> TestRun:
+        async with sem:
+            response = await provider.acomplete(
+                prompt,
+                temperature=config.defaults.temperature,
+                max_output_tokens=config.defaults.max_output_tokens,
+            )
+            evaluations = evaluate_response(test, response)
+            status = evaluation_status(evaluations)
+            return TestRun(
+                test_id=test.id,
+                provider=response.provider,
+                model=response.model,
+                input=prompt,
+                output=response.output,
+                latency_ms=response.latency_ms,
+                input_tokens=response.input_tokens,
+                output_tokens=response.output_tokens,
+                estimated_cost_usd=response.estimated_cost_usd,
+                provenance=with_response(fingerprint(config, test, prompt), response),
+                evaluations=evaluations,
+                status=status,
+            )
+
+    tasks = [_run_single(test, prompt) for test, prompt in prepared]
+    return list(await asyncio.gather(*tasks))
+
+
 def _execute_test(config: Config, provider, test: TestCase, prompt: str) -> TestRun:
     response = provider.complete(
         prompt,
@@ -121,18 +155,9 @@ def run_suite(config: Config, config_path: Path) -> RegressionReport:
     if concurrency <= 1 or len(prepared) <= 1:
         runs = [_execute_test(config, provider, test, prompt) for test, prompt in prepared]
     else:
-        max_workers = min(concurrency, len(prepared))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [
-                pool.submit(_execute_test, config, provider, test, prompt)
-                for test, prompt in prepared
-            ]
-            try:
-                runs = [future.result() for future in futures]
-            except Exception:
-                for future in futures:
-                    future.cancel()
-                raise
+        from promptdrift.providers.resilience import run_async_sync
+
+        runs = run_async_sync(lambda: _async_run_suite(config, prepared, provider))
     return RegressionReport(
         provider=config.provider.type,
         model=config.provider.model,
